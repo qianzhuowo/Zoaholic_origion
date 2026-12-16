@@ -67,12 +67,14 @@ export function useChannelOAuth({
   // 目的：在不继续拆分 CRUD、Key、子渠道等逻辑的前提下，降低 useChannelEditor 的体积和职责范围。
   const [oauthAccounts, setOauthAccounts] = useState<Record<string, any>>({});
   const oauthKeyFocusSnapshotRef = useRef<Record<number, string>>({});
+  const oauthRefreshSeqRef = useRef(0);
   const [importModalIdx, setImportModalIdx] = useState<number | null>(null);
   const [importToken, setImportToken] = useState('');
   const [importing, setImporting] = useState(false);
   const [oauthManualState, setOauthManualState] = useState<OAuthManualState | null>(null);
   const [manualUrl, setManualUrl] = useState('');
   const [exchanging, setExchanging] = useState(false);
+  const oauthMessageCleanupRef = useRef<(() => void) | null>(null);
 
   const isOAuthOverlayOpen = importModalIdx !== null || oauthManualState !== null;
   const selectedChannelType = channelTypes.find(c => c.id === (formData?.engine || ''));
@@ -139,9 +141,16 @@ export function useChannelOAuth({
     if (isModalOpen && isOAuthEngine) {
       void refreshOAuthAccounts();
     } else if (!isModalOpen) {
+      oauthMessageCleanupRef.current?.();
       setOauthAccounts({});
     }
   }, [isModalOpen, isOAuthEngine, refreshOAuthAccounts]);
+
+  useEffect(() => {
+    return () => {
+      oauthMessageCleanupRef.current?.();
+    };
+  }, []);
 
   useEffect(() => {
     // 修改原因：OAuth 面板打开后，已有账号如果缺少标准 quota，需要自动批量补查一次余额。
@@ -162,6 +171,9 @@ export function useChannelOAuth({
     });
     if (targets.length === 0) return;
 
+    const controller = new AbortController();
+    let cancelled = false;
+
     setOauthAccounts(prev => {
       const next = { ...prev };
       for (const [keyId] of targets) {
@@ -173,6 +185,7 @@ export function useChannelOAuth({
     apiFetch('/v1/channels/balance', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      signal: controller.signal,
       body: JSON.stringify({
         provider: formData?.provider,
         engine: formData?.engine,
@@ -183,13 +196,16 @@ export function useChannelOAuth({
     })
       .then(async res => {
         if (res.ok) return await res.json();
-        try {
-          const errBody = await res.json();
-          toastWarning(errBody?.error || `HTTP ${res.status}`);
-        } catch { /* ignore */ }
+        if (!cancelled) {
+          try {
+            const errBody = await res.json();
+            toastWarning(errBody?.error || `HTTP ${res.status}`);
+          } catch { /* ignore */ }
+        }
         return null;
       })
       .then(data => {
+        if (cancelled) return;
         setOauthAccounts(prev => {
           const next = { ...prev };
           const perAccount = data?.results || {};
@@ -216,6 +232,7 @@ export function useChannelOAuth({
         });
       })
       .catch(() => {
+        if (cancelled) return;
         setOauthAccounts(prev => {
           const next = { ...prev };
           for (const [keyId] of targets) {
@@ -227,6 +244,11 @@ export function useChannelOAuth({
           return next;
         });
       });
+
+    return () => {
+      cancelled = true;
+      controller.abort();
+    };
   }, [isModalOpen, isOAuthEngine, oauthAccounts, token, formData?.provider]);
 
   const handleOAuthKeyFocus = (idx: number, keyStr: string) => {
@@ -330,30 +352,61 @@ export function useChannelOAuth({
         return;
       }
       const { auth_url, state, mode } = await res.json();
-      const authWindow = window.open(auth_url, '_blank', 'width=600,height=700');
-      if (!authWindow) {
-        toastError('无法打开弹出窗口，请允许弹窗后重试');
+      if (typeof state !== 'string' || !state) {
+        toastError('授权状态无效，请重试', '发起登录失败');
         return;
       }
+      const expectedOrigin = window.location.origin;
       if (mode === 'manual') {
+        const authWindow = window.open(auth_url, '_blank', 'width=600,height=700');
+        if (!authWindow) {
+          toastError('无法打开弹出窗口，请允许弹窗后重试');
+          return;
+        }
         setOauthManualState({ idx, state, provider: providerName });
         setManualUrl('');
         return;
       }
+      oauthMessageCleanupRef.current?.();
+      let authWindow: Window | null = null;
       let timeoutId: number | undefined;
-      const handler = (event: MessageEvent) => {
-        if (event.data?.type !== 'oauth_callback_success') return;
-        if (event.data?.state && event.data.state !== state) return;
-        if (event.data?.provider && event.data.provider !== providerName) return;
-        window.removeEventListener('message', handler);
-        if (timeoutId !== undefined) window.clearTimeout(timeoutId);
-        const keyId = event.data.key_id;
+      let handler: ((event: MessageEvent) => void) | undefined;
+      const cleanup = () => {
+        if (handler) {
+          window.removeEventListener('message', handler);
+        }
+        if (timeoutId !== undefined) {
+          window.clearTimeout(timeoutId);
+          timeoutId = undefined;
+        }
+        if (oauthMessageCleanupRef.current === cleanup) {
+          oauthMessageCleanupRef.current = null;
+        }
+      };
+      // ⚠️ 高风险边界：窗口消息处理前必须严格核对预期 origin、授权窗口引用及非空 state/provider，切勿改为可选校验。
+      handler = (event: MessageEvent) => {
+        if (event.origin !== expectedOrigin) return;
+        if (event.source !== authWindow) return;
+        if (!authWindow) return;
+        if (!event.data || typeof event.data !== 'object') return;
+        if (event.data.type !== 'oauth_callback_success') return;
+        if (event.data.state !== state) return;
+        if (event.data.provider !== providerName) return;
+        cleanup();
+        const keyId = typeof event.data.key_id === 'string' ? event.data.key_id : '';
         if (keyId && !event.data.already_exists) updateKeyAtIndex(idx, keyId);
         void refreshOAuthAccounts();
         if (!authWindow.closed) authWindow.close();
       };
+      oauthMessageCleanupRef.current = cleanup;
       window.addEventListener('message', handler);
-      timeoutId = window.setTimeout(() => window.removeEventListener('message', handler), 300000);
+      authWindow = window.open(auth_url, '_blank', 'width=600,height=700');
+      if (!authWindow) {
+        cleanup();
+        toastError('无法打开弹出窗口，请允许弹窗后重试');
+        return;
+      }
+      timeoutId = window.setTimeout(cleanup, 300000);
     } catch (e) {
       toastError(e instanceof Error ? e.message : String(e), '登录出错');
     }
